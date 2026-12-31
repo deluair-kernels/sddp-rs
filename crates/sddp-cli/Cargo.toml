@@ -1,0 +1,17 @@
+[package]
+name = "sddp-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+sddp-core = { path = "../sddp-core" }
+serde_json = "1"
+
+[[bin]]
+name = "sddp"
+path = "src/main.rs"
+
+[[bin]]
+name = "kernel"
+path = "../../benchmarks/kernel.rs"
