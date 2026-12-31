@@ -1,8 +1,26 @@
 use super::*;
 use highs::{HighsModelStatus, RowProblem, Sense};
 
+#[derive(PartialEq, Clone, Copy)]
+pub(super) enum Need {
+    Full,
+    State,
+    Support,
+    Cost,
+}
+
 impl System {
     pub(super) fn solve(&self, t: usize, x: &[f64], o: &Outcome, cuts: &[Cut]) -> Result<Dispatch> {
+        self.project(t, x, o, cuts, Need::Full)
+    }
+    pub(super) fn project(
+        &self,
+        t: usize,
+        x: &[f64],
+        o: &Outcome,
+        cuts: &[Cut],
+        need: Need,
+    ) -> Result<Dispatch> {
         let s = &self.stages[t];
         let n = self.basins.len();
         let mut lp = RowProblem::new();
@@ -10,11 +28,11 @@ impl System {
         let input: Vec<_> = x.iter().map(|&v| lp.add_column(0., v..=v)).collect();
         let mut next = Vec::with_capacity(x.len());
         let mut balances = Vec::with_capacity(n);
-        let mut supply = vec![];
-        let mut release = vec![];
-        let mut spill = vec![];
-        let mut generation = vec![];
-        let mut charge = vec![];
+        let mut supply = Vec::with_capacity(2 * n + s.thermal.len() + 1);
+        let mut release = Vec::with_capacity(n);
+        let mut spill = Vec::with_capacity(n);
+        let mut generation = Vec::with_capacity(n);
+        let mut charge = Vec::with_capacity(n);
         let mut inflows = Vec::with_capacity(n);
         let h = n * self.lags;
         let history = &input[x.len() - h..];
@@ -104,6 +122,8 @@ impl System {
             .map_err(|e| format!("stage {t} model: {e:?}"))?;
         model.make_quiet();
         model.set_threads(std::num::NonZeroU32::MIN);
+        model.set_option("primal_feasibility_tolerance", 1e-9);
+        model.set_option("dual_feasibility_tolerance", 1e-9);
         let solved = model
             .try_solve()
             .map_err(|e| format!("stage {t} solve: {e:?}"))?;
@@ -114,22 +134,55 @@ impl System {
             ));
         }
         let sol = solved.get_solution();
+        if !solved.objective_value().is_finite()
+            || !sol
+                .columns()
+                .iter()
+                .chain(&sol.dual_columns()[..x.len()])
+                .all(|v| v.is_finite())
+        {
+            return Err(format!("stage {t}: nonfinite solution"));
+        }
+        let cost = thermal
+            .iter()
+            .zip(&s.thermal)
+            .fold(sol.columns()[shed.index()] * s.shortage, |acc, (k, p)| {
+                acc + sol.columns()[k.index()] * p[1]
+            });
+        if !cost.is_finite() {
+            return Err(format!("stage {t}: immediate cost overflow"));
+        }
         let values =
             |keys: Vec<highs::Col>| keys.into_iter().map(|k| sol.columns()[k.index()]).collect();
+        let details = |keys| {
+            if need == Need::Full {
+                values(keys)
+            } else {
+                Vec::new()
+            }
+        };
         let value = solved.objective_value();
         Ok(Dispatch {
             regime: o.regime,
-            inflow: values(inflows),
-            next: values(next),
-            thermal: values(thermal),
-            generation: values(generation),
-            release: values(release),
-            charge: values(charge),
-            spill: values(spill),
+            inflow: details(inflows),
+            next: if need == Need::Support {
+                vec![]
+            } else {
+                values(next)
+            },
+            thermal: details(thermal),
+            generation: details(generation),
+            release: details(release),
+            charge: details(charge),
+            spill: details(spill),
             shortage: sol.columns()[shed.index()],
-            cost: value - sol.columns()[theta.index()],
+            cost,
             value,
-            gradient: sol.dual_columns()[..x.len()].to_vec(),
+            gradient: if matches!(need, Need::Full | Need::Support) {
+                sol.dual_columns()[..x.len()].to_vec()
+            } else {
+                vec![]
+            },
         })
     }
 }

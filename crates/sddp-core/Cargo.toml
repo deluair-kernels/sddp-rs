@@ -8,3 +8,7 @@ license = "MIT"
 highs = "2.4"
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
+csv = "1.4"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }
+wide = "0.7"

@@ -1,7 +1,12 @@
 //! Finite horizon, observation-before-dispatch stochastic scheduling.
 mod dispatch;
+use dispatch::Need;
 mod envelope;
+mod grid;
+mod par;
 pub use envelope::Envelope;
+pub use grid::{Grid, StorageScreen};
+pub use par::{ParFit, SeasonFit, fit_par};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +26,7 @@ pub struct Basin {
     pub retention: f64,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Outcome {
     pub probability: f64,
@@ -85,6 +90,13 @@ impl Cut {
 pub struct Policy {
     pub cuts: Vec<Vec<Vec<Cut>>>,
     pub bounds: Vec<f64>,
+}
+#[derive(Serialize)]
+pub struct Evaluation {
+    pub paths: usize,
+    pub mean_cost: f64,
+    pub standard_error: f64,
+    pub mean_shortage: f64,
 }
 type Result<T> = std::result::Result<T, String>;
 fn nonnegative(x: f64) -> bool {
@@ -157,7 +169,15 @@ impl System {
                 return Err("inconsistent regime count".into());
             }
             for row in season {
-                if (row.iter().map(|o| o.probability).sum::<f64>() - 1.0).abs() > 1e-12 {
+                // Equal-mass empirical rows can have hundreds of thousands of atoms.
+                let (mut total, mut correction) = (0., 0.);
+                for outcome in row {
+                    let p = outcome.probability - correction;
+                    let next = total + p;
+                    correction = (next - total) - p;
+                    total = next;
+                }
+                if (total - 1.0).abs() > 1e-12 {
                     return Err("transition probabilities must sum to one".into());
                 }
                 for o in row {
@@ -177,8 +197,14 @@ impl System {
     fn row(&self, t: usize, r: usize) -> &[Outcome] {
         &self.seasons[t % self.seasons.len()][r]
     }
-    fn path(&self, p: &Policy, mut seed: u64) -> Result<Vec<Dispatch>> {
-        let mut path: Vec<Dispatch> = Vec::with_capacity(self.stages.len());
+    fn walk(
+        &self,
+        p: &Policy,
+        mut seed: u64,
+        need: Need,
+        mut visit: impl FnMut(Dispatch),
+    ) -> Result<()> {
+        let mut x = self.initial.clone();
         let mut r = self.regime;
         for t in 0..self.stages.len() {
             let row = self.row(t, r);
@@ -190,15 +216,17 @@ impl System {
                     u < 0.0
                 })
                 .unwrap_or(row.last().unwrap());
-            let x = path.last().map_or(&self.initial, |d| &d.next);
-            path.push(self.solve(t, x, o, &p.cuts[t + 1][o.regime])?);
+            let d = self.project(t, &x, o, &p.cuts[t + 1][o.regime], need)?;
+            x.clone_from(&d.next);
+            visit(d);
             r = o.regime;
         }
-        Ok(path)
+        Ok(())
     }
     fn check_policy(&self, p: &Policy) -> Result<()> {
         self.validate()?;
         if p.cuts.len() != self.stages.len() + 1
+            || p.cuts.last().unwrap().iter().any(|pool| !pool.is_empty())
             || p.cuts.iter().any(|s| {
                 s.len() != self.seasons[0].len()
                     || s.iter().flatten().any(|c| {
@@ -239,31 +267,132 @@ impl System {
     /// Simulate the trained policy on a fresh random stream.
     pub fn simulate(&self, p: &Policy, seed: u64) -> Result<Vec<Dispatch>> {
         self.check_policy(p)?;
-        self.path(p, seed)
+        let mut path = Vec::with_capacity(self.stages.len());
+        self.walk(p, seed, Need::Full, |d| path.push(d))?;
+        Ok(path)
+    }
+    /// Nominal Monte Carlo uncertainty, conditional on the frozen policy.
+    pub fn evaluate(&self, p: &Policy, paths: usize, mut seed: u64) -> Result<Evaluation> {
+        self.check_policy(p)?;
+        if paths < 2 {
+            return Err("evaluation needs at least two paths".into());
+        }
+        let seeds: Vec<_> = (0..paths).map(|_| splitmix(&mut seed)).collect();
+        let totals = seeds
+            .into_par_iter()
+            .map(|s| {
+                let (mut cost, mut shortage) = (0., 0.);
+                self.walk(p, s, Need::Cost, |d| {
+                    cost += d.cost;
+                    shortage += d.shortage
+                })?;
+                Ok((cost, shortage))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (mut mean, mut m2, mut shed) = (0., 0., 0.);
+        for (i, (cost, shortage)) in totals.into_iter().enumerate() {
+            let n = (i + 1) as f64;
+            let delta = cost - mean;
+            mean += delta / n;
+            m2 += delta * (cost - mean);
+            shed += (shortage - shed) / n;
+        }
+        if !mean.is_finite() || !m2.is_finite() || !shed.is_finite() {
+            return Err("simulation totals overflow".into());
+        }
+        Ok(Evaluation {
+            paths,
+            mean_cost: mean,
+            standard_error: (m2 / (paths - 1) as f64 / paths as f64).sqrt(),
+            mean_shortage: shed,
+        })
+    }
+    /// Exhaustive policy value under the same nested risk law as the lower bound.
+    /// Each joint outcome consumes one LP from the caller's budget.
+    pub fn evaluate_tree(&self, p: &Policy, mut budget: usize) -> Result<f64> {
+        self.check_policy(p)?;
+        struct Node {
+            regime: usize,
+            state: Vec<f64>,
+            cost: f64,
+            prob: f64,
+            branches: Vec<(f64, f64, ())>,
+        }
+        let mut stack = vec![Node {
+            regime: self.regime,
+            state: self.initial.clone(),
+            cost: 0.,
+            prob: 1.,
+            branches: vec![],
+        }];
+        loop {
+            let t = stack.len() - 1;
+            let top = stack.last().unwrap();
+            if t < self.stages.len()
+                && let Some(o) = self.row(t, top.regime).get(top.branches.len())
+            {
+                budget = budget
+                    .checked_sub(1)
+                    .ok_or("policy tree exceeds LP budget")?;
+                let d = self.project(t, &top.state, o, &p.cuts[t + 1][o.regime], Need::Cost)?;
+                stack.push(Node {
+                    regime: o.regime,
+                    state: d.next,
+                    cost: d.cost,
+                    prob: o.probability,
+                    branches: vec![],
+                });
+                continue;
+            }
+            let mut node = stack.pop().unwrap();
+            self.risk_weights(&mut node.branches);
+            let value = node
+                .branches
+                .iter()
+                .fold(node.cost, |v, (q, w, _)| v + q * w);
+            if !value.is_finite() {
+                return Err("tree cost overflow".into());
+            }
+            let Some(parent) = stack.last_mut() else {
+                return Ok(value);
+            };
+            parent.branches.push((value, node.prob, ()));
+        }
+    }
+    fn risk_weights<T>(&self, parts: &mut [(f64, f64, T)]) {
+        if self.risk == 0. || self.alpha == 0. {
+            return;
+        }
+        parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let tail = 1. - self.alpha;
+        let mut left = tail;
+        for (_, prob, _) in parts {
+            let mass = left.min(*prob);
+            left -= mass;
+            *prob = (1. - self.risk) * *prob + self.risk * (mass / tail);
+        }
     }
     fn support(&self, t: usize, r: usize, x: &[f64], p: &Policy) -> Result<Cut> {
-        let mut parts = Vec::new();
+        let mut parts = Vec::with_capacity(self.row(t, r).len());
         for o in self.row(t, r) {
-            let d = self.solve(t, x, o, &p.cuts[t + 1][o.regime])?;
+            let d = self.project(t, x, o, &p.cuts[t + 1][o.regime], Need::Support)?;
             parts.push((d.value, o.probability, d.gradient));
         }
-        parts.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let tail = 1.0 - self.alpha;
-        let mut left = tail;
+        self.risk_weights(&mut parts);
         let mut c = Cut {
             intercept: 0.0,
             slope: vec![0.0; x.len()],
         };
-        for (value, prob, g) in parts {
-            let mass = left.min(prob);
-            left -= mass;
-            let w = (1.0 - self.risk) * prob + self.risk * (mass / tail);
+        for (value, w, g) in parts {
             c.intercept += w * value;
             for (s, a) in c.slope.iter_mut().zip(g) {
                 *s += w * a
             }
         }
         c.intercept -= c.slope.iter().zip(x).map(|(a, b)| a * b).sum::<f64>();
+        if !c.intercept.is_finite() || !c.slope.iter().all(|a| a.is_finite()) {
+            return Err(format!("stage {t}: nonfinite cut"));
+        }
         Ok(c)
     }
     pub fn train(&self, iterations: usize, paths: usize, mut seed: u64) -> Result<Policy> {
@@ -281,28 +410,32 @@ impl System {
             let trials = seeds
                 .into_par_iter()
                 .map(|s| {
-                    self.path(&policy, s).map(|path| {
-                        path.into_iter()
-                            .map(|d| (d.regime, d.next))
-                            .collect::<Vec<_>>()
-                    })
+                    let mut trial = Vec::with_capacity(self.stages.len());
+                    self.walk(&policy, s, Need::State, |d| trial.push((d.regime, d.next)))?;
+                    Ok(trial)
                 })
                 .collect::<Result<Vec<_>>>()?;
             for t in (0..self.stages.len()).rev() {
-                let count = if t == 0 { 1 } else { paths };
-                // Condition on the visited regime. Cross-pairing a history with
-                // an unreachable regime can violate the PAR support.
-                let new = (0..count)
+                // Preserve input order and never pair histories with unvisited regimes.
+                let mut states = Vec::new();
+                if t == 0 {
+                    states.push((self.regime, &self.initial));
+                } else {
+                    let mut seen = std::collections::HashSet::with_capacity(paths);
+                    for path in &trials {
+                        let (r, x) = &path[t - 1];
+                        let key: Vec<_> = x
+                            .iter()
+                            .map(|&v| if v == 0. { 0 } else { v.to_bits() })
+                            .collect();
+                        if seen.insert((*r, key)) {
+                            states.push((*r, x))
+                        }
+                    }
+                }
+                let new = states
                     .into_par_iter()
-                    .map(|i| {
-                        let (r, x) = if t == 0 {
-                            (self.regime, &self.initial)
-                        } else {
-                            let (r, x) = &trials[i][t - 1];
-                            (*r, x)
-                        };
-                        self.support(t, r, x, &policy).map(|cut| (r, cut))
-                    })
+                    .map(|(r, x)| self.support(t, r, x, &policy).map(|c| (r, c)))
                     .collect::<Result<Vec<_>>>()?;
                 for (r, c) in new {
                     let pool = &mut policy.cuts[t][r];
